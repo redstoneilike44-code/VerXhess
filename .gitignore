@@ -1,0 +1,9 @@
+# build output
+verxhess
+*.o
+# training data and match logs (large, not part of the engine)
+*.pgn
+!games/*.pgn
+data.txt
+zurichess.txt
+params_tuned.h
