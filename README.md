@@ -54,3 +54,8 @@ The tuned values in `params.h` were fitted on a public set of quiet, labeled pos
 ## License
 
 GPL-3.0-or-later. See `LICENSE`. The logo in `assets/` was made with Gemini.
+
+# Info
+VerXhess was made inside of the Operating System Linux Arch.
+It was made in about 1 day.
+
