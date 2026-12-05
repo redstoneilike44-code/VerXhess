@@ -39,6 +39,19 @@ Or by hand: `gcc -O2 -Wall -o verxhess verxhess.c -lm`
 
 There is no official rating. In its own testing (cutechess-cli, many games on one machine), each change had to beat the previous version. Against Stockfish with its strength deliberately limited it won comfortably at the lower levels, and it loses to full-strength Stockfish. Results against a weakened Stockfish overstate real strength, so treat them as a rough guide only.
 
+## Live tree viewer
+
+`tools/viewer.py` lets you play against Vx in your browser while a map of its search tree is drawn live. It needs only Python 3.
+
+```
+make
+python3 tools/viewer.py
+```
+
+Then open http://localhost:8000 if it does not open by itself. Each circle is a position the engine searched and each line is a move. Bigger circles mean more positions searched below them, color shows who is better (cyan is good for Vx, orange is bad), a filled circle is an exact score and a ring is a line that was cut off early by alpha-beta, and the yellow line is Vx's main line. Hover over a circle to see the line and its score. You can also choose to watch Vx play itself.
+
+The engine produces the data itself: with the UCI option `ShowTree` set to true it prints `info string vxtree {...}` after every finished depth. The option is off by default and does not change the search.
+
 ## Training data
 
 The tuned values in `params.h` were fitted on a public set of quiet, labeled positions (the Zurichess set). That data file is not included in this repository. `tools/pgn2data.py` turns PGN games into the same file format if you want to tune on your own games.
@@ -47,15 +60,14 @@ The tuned values in `params.h` were fitted on a public set of quiet, labeled pos
 
 - `verxhess.c` - the whole engine
 - `params.h` - the tuned evaluation parameters
-- `tools/` - the PGN-to-data script and a small opening set for testing
+- `tools/` - the live tree viewer, the PGN-to-data script and a small opening set for testing
 - `games/` - a sample game
 - `assets/` - logo and icons
 
 ## License
 
-GPL-3.0-or-later. See `LICENSE`. The logo in `assets/` was made with Gemini.
+GPL-3.0-or-later. See `LICENSE`. The logo in `assets/` was made with Gemini. `tools/chess.js` is the chess.js library by Jeff Hlywa (BSD-2-Clause, see `tools/chess.js-LICENSE`).
 
 # Info
 VerXhess was made inside of the Operating System Linux Arch.
 It was made in about 1 day.
-

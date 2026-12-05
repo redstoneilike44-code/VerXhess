@@ -1,0 +1,445 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VerXhess live tree</title>
+<style>
+  :root { --bg:#202020; --panel:#2c2c2c; --line:#4a4a4a; --text:#f4f4f4; --dim:#c9c9c9; --yellow:#ffd60a; --cyan:#2ee6ff; --orange:#ff9a3c; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font-family: system-ui, "Segoe UI", Roboto, sans-serif; }
+  header { display:flex; align-items:center; gap:14px; padding:10px 20px; border-bottom:1px solid var(--line); height:64px; }
+  header img { width:44px; height:44px; border-radius:8px; }
+  header h1 { margin:0; font-size:22px; font-weight:700; }
+  header h1 span { font-weight:500; color:var(--dim); font-size:16px; margin-left:8px; }
+  main { display:grid; grid-template-columns: 548px minmax(0,1fr); gap:18px; padding:16px 20px; height:calc(100% - 64px); }
+  #left { display:flex; flex-direction:column; gap:12px; min-height:0; overflow:auto; }
+  #board { width:512px; height:512px; display:grid; grid-template-columns:repeat(8,64px); grid-template-rows:repeat(8,64px); border:3px solid var(--line); border-radius:4px; user-select:none; }
+  .sq { position:relative; display:flex; align-items:center; justify-content:center; font-size:50px; line-height:1; cursor:default;
+        font-family:"DejaVu Sans","Noto Sans Symbols2","Segoe UI Symbol",sans-serif; }
+  .sq.light { background:#f0d9b5; } .sq.dark { background:#b58863; }
+  .sq.last::before { content:""; position:absolute; inset:0; background:rgba(255,214,10,.55); }
+  .sq.sel::before { content:""; position:absolute; inset:0; background:rgba(46,230,255,.6); }
+  .sq .p { position:relative; }
+  .sq .p.w { color:#fff; text-shadow:0 0 2px #000,0 0 2px #000,0 0 3px #000,1px 1px 0 #000,-1px -1px 0 #000,1px -1px 0 #000,-1px 1px 0 #000; }
+  .sq .p.b { color:#000; text-shadow:0 0 2px #fff,0 0 3px #fff; }
+  .sq .dot { position:absolute; width:18px; height:18px; border-radius:50%; background:#12c4dd; border:2px solid #003b44; }
+  .sq .coord { position:absolute; left:3px; bottom:1px; font-size:11px; font-family:system-ui,sans-serif; color:#333; font-weight:700; }
+  .sq.clickable { cursor:pointer; }
+  #status { background:var(--panel); border-radius:8px; padding:10px 12px; min-height:62px; font-size:15px; line-height:1.45; }
+  #status b { color:var(--yellow); }
+  #controls { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+  select, button { background:var(--panel); color:var(--text); border:1px solid #666; border-radius:6px; padding:7px 12px; font-size:14px; font-family:inherit; cursor:pointer; }
+  button:hover, select:hover { border-color:var(--yellow); }
+  #timebox { display:flex; align-items:center; gap:8px; font-size:14px; color:var(--dim); }
+  #timebox input { width:130px; }
+  #moves { background:var(--panel); border-radius:8px; padding:8px 12px; font-size:14px; line-height:1.6; min-height:44px; max-height:140px; overflow:auto; color:var(--dim); }
+  #right { position:relative; min-width:0; min-height:0; background:var(--panel); border-radius:10px; overflow:hidden; }
+  canvas { width:100%; height:100%; display:block; }
+  #hud { position:absolute; left:16px; top:12px; font-size:15px; line-height:1.5; pointer-events:none; }
+  #hud b { color:var(--yellow); font-size:20px; }
+  #legend { position:absolute; left:12px; bottom:12px; width:220px; font-size:12px; line-height:1.7; color:var(--dim); pointer-events:none; background:rgba(32,32,32,.85); padding:8px 10px; border-radius:8px; }
+  #legend .row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .bar { width:60px; height:12px; border-radius:6px; background:linear-gradient(90deg,#ff8c28,#ebebeb,#28e1ff); }
+  .sw { display:inline-block; width:14px; height:14px; border-radius:50%; background:#ebebeb; }
+  .sw.ring { background:transparent; border:3px solid #ebebeb; width:16px; height:16px; }
+  .ln { display:inline-block; width:22px; height:4px; background:var(--yellow); border-radius:2px; }
+  #tip { position:absolute; display:none; max-width:340px; background:#101010; border:1px solid var(--yellow); border-radius:8px; padding:8px 10px; font-size:13px; line-height:1.45; pointer-events:none; z-index:5; }
+  #tip b { color:var(--yellow); }
+  @media (max-width:1150px) { main { grid-template-columns:1fr; height:auto; } #right { height:640px; } }
+</style>
+</head>
+<body>
+<header>
+  <img src="/icon.png" alt="VerXhess logo">
+  <h1>VerXhess <span>live search tree</span></h1>
+</header>
+<main>
+  <section id="left">
+    <div id="board"></div>
+    <div id="status">Loading...</div>
+    <div id="controls">
+      <select id="mode" aria-label="Who plays">
+        <option value="white">You play White</option>
+        <option value="black">You play Black</option>
+        <option value="watch">Watch Vx play itself</option>
+      </select>
+      <button id="newgame">New game</button>
+      <button id="flip">Flip board</button>
+      <button id="pause" style="display:none">Pause</button>
+      <div id="timebox"><label for="time">Think time</label><input id="time" type="range" min="0.3" max="10" step="0.1" value="2"><span id="timeval">2.0 s</span></div>
+    </div>
+    <div id="moves"></div>
+  </section>
+  <section id="right">
+    <canvas id="tree"></canvas>
+    <div id="hud"></div>
+    <div id="legend">
+      <div class="row"><span>bad</span><span class="bar"></span><span>good for Vx</span></div>
+      <div class="row"><span class="sw"></span> exact score</div>
+      <div class="row"><span class="sw ring"></span> cut off early</div>
+      <div class="row"><span class="ln"></span> Vx's main line</div>
+      <div class="row">bigger circle = more positions searched</div>
+    </div>
+    <div id="tip"></div>
+  </section>
+</main>
+
+<script src="/chess.js"></script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const GLYPH = { k:"♚", q:"♛", r:"♜", b:"♝", n:"♞", p:"♟︎" };
+const MATE_LIMIT = 48000;
+
+/* ------------------------------------------------------------------ game and board */
+let game = new Chess();
+let mode = "white", flipped = false, selected = null, targets = new Set(), lastMove = null;
+let busy = false, paused = false, gameId = 0, seenSeq = -1;
+let thinkFen = null;
+
+function userTurn() { return mode !== "watch" && !game.game_over() && game.turn() === (mode === "white" ? "w" : "b"); }
+
+function drawBoard() {
+  const el = $("board"); el.innerHTML = "";
+  const b = game.board();
+  for (let r = 0; r < 8; r++) for (let f = 0; f < 8; f++) {
+    const rr = flipped ? 7 - r : r, ff = flipped ? 7 - f : f;
+    const sq = "abcdefgh"[ff] + (8 - rr);
+    const cell = document.createElement("div");
+    cell.className = "sq " + (((rr + ff) % 2 === 0) ? "light" : "dark");
+    if (lastMove && (lastMove.from === sq || lastMove.to === sq)) cell.classList.add("last");
+    if (selected === sq) cell.classList.add("sel");
+    const pc = b[rr][ff];
+    if (pc) {
+      const s = document.createElement("span");
+      s.className = "p " + pc.color; s.textContent = GLYPH[pc.type];
+      cell.appendChild(s);
+      if (userTurn() && pc.color === game.turn()) cell.classList.add("clickable");
+    }
+    if (targets.has(sq)) {
+      const d = document.createElement("div"); d.className = "dot"; cell.appendChild(d);
+      cell.classList.add("clickable");
+    }
+    if (f === 0) { const c = document.createElement("span"); c.className = "coord"; c.textContent = 8 - rr; cell.appendChild(c); }
+    cell.addEventListener("click", () => onSquare(sq));
+    el.appendChild(cell);
+  }
+}
+
+function onSquare(sq) {
+  if (!userTurn() || busy) return;
+  if (selected && targets.has(sq)) { playUser(selected, sq); return; }
+  const pc = game.get(sq);
+  if (pc && pc.color === game.turn()) {
+    selected = sq;
+    targets = new Set(game.moves({ square: sq, verbose: true }).map(m => m.to));
+  } else { selected = null; targets = new Set(); }
+  drawBoard();
+}
+
+function playUser(from, to) {
+  const m = game.move({ from, to, promotion: "q" });      /* promotions always become a queen */
+  selected = null; targets = new Set();
+  if (!m) { drawBoard(); return; }
+  lastMove = m;
+  afterMove();
+}
+
+function afterMove() {
+  drawBoard(); renderMoves();
+  if (game.game_over()) { showResult(); return; }
+  if (!userTurn()) maybeAskEngine();
+  else setStatus("<b>Your move.</b> Click a piece, then a highlighted square.");
+}
+
+function showResult() {
+  let t = "Game over.";
+  if (game.in_checkmate()) t = "Checkmate. " + (game.turn() === "w" ? "Black" : "White") + " wins.";
+  else if (game.in_stalemate()) t = "Draw by stalemate.";
+  else if (game.in_threefold_repetition()) t = "Draw by repetition.";
+  else if (game.insufficient_material()) t = "Draw: not enough pieces.";
+  else if (game.in_draw()) t = "Draw (50-move rule).";
+  setStatus("<b>" + t + "</b> Press New game to play again.");
+}
+
+function renderMoves() {
+  const h = game.history(); let out = "";
+  for (let i = 0; i < h.length; i++) out += (i % 2 === 0 ? (i / 2 + 1) + ". " : "") + h[i] + " ";
+  $("moves").textContent = out || "No moves yet.";
+  $("moves").scrollTop = 1e6;
+}
+
+function setStatus(html) { $("status").innerHTML = html; }
+
+/* ------------------------------------------------------------------ talking to the engine */
+async function maybeAskEngine() {
+  if (busy || game.game_over() || userTurn() || (mode === "watch" && paused)) return;
+  busy = true; const myGame = gameId;
+  drawBoard();
+  const hist = game.history({ verbose: true });
+  const moves = hist.map(m => m.from + m.to + (m.promotion || ""));
+  thinkFen = game.fen();
+  const movetime = Math.round(parseFloat($("time").value) * 1000);
+  let job;
+  try {
+    const r = await fetch("/think", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fen: "startpos", moves, movetime }) });
+    if (!r.ok) throw new Error("engine busy or refused");
+    job = (await r.json()).job;
+  } catch (e) { busy = false; setStatus("Could not reach the engine: " + e.message); return; }
+  setStatus("<b>Vx is thinking...</b>");
+  let bm = null;
+  while (myGame === gameId) {
+    let s;
+    try { s = await (await fetch("/state?seen=" + seenSeq)).json(); }
+    catch (e) { await sleep(300); continue; }
+    if (s.tree !== undefined && s.treeseq !== seenSeq) { seenSeq = s.treeseq; setTree(s.tree, thinkFen); }
+    if (s.info && s.job === job && s.thinking) showInfo(s.info);
+    if (s.job === job && !s.thinking && s.bestmove) { bm = s.bestmove; break; }
+    await sleep(90);
+  }
+  busy = false;
+  if (myGame !== gameId || !bm) return;
+  const m = game.move({ from: bm.slice(0, 2), to: bm.slice(2, 4), promotion: bm[4] });
+  if (!m) { setStatus("Vx answered with a move the board does not accept: " + bm); return; }
+  lastMove = m;
+  await sleep(mode === "watch" ? 600 : 100);
+  if (myGame === gameId) afterMove();
+}
+
+function scoreText(info) {
+  if (info.scoretype === "mate") return (info.score > 0 ? "Vx mates in " : "Vx gets mated in ") + Math.abs(info.score);
+  const v = info.score / 100;
+  return (v > 0 ? "+" : "") + v.toFixed(2);
+}
+
+function showInfo(info) {
+  const nps = info.time > 0 ? Math.round(info.nodes / info.time * 1000) : 0;
+  let best = "";
+  if (info.pv && info.pv.length && thinkFen) {
+    try { const c = new Chess(thinkFen); const m = c.move({ from: info.pv[0].slice(0,2), to: info.pv[0].slice(2,4), promotion: info.pv[0][4] }); if (m) best = " &middot; best so far <b>" + m.san + "</b>"; } catch (e) {}
+  }
+  setStatus("<b>Vx is thinking...</b><br>depth " + info.depth + " &middot; score " + scoreText(info) + best +
+            "<br>" + fmtNum(info.nodes) + " positions &middot; " + fmtNum(nps) + " per second");
+}
+
+function fmtNum(n) { return n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(0) + "k" : String(n); }
+
+/* ------------------------------------------------------------------ the tree map */
+const canvas = $("tree"), ctx = canvas.getContext("2d");
+let W = 800, H = 600, DPR = 1;
+let nodes = null, treeMeta = null;
+const view = new Map();           /* path -> animated position and size */
+let hover = null;
+
+function resizeCanvas() {
+  const r = canvas.getBoundingClientRect();
+  DPR = window.devicePixelRatio || 1; W = r.width; H = r.height;
+  canvas.width = Math.round(W * DPR); canvas.height = Math.round(H * DPR);
+  if (nodes) layoutTree();
+}
+new ResizeObserver(resizeCanvas).observe($("right"));
+
+function rsValue(n) { return n.ply % 2 === 0 ? n.score : -n.score; }   /* score for the side Vx plays */
+function clampView(v) { return Math.max(-150, Math.min(150, v)); }   /* colors saturate at +-1.5 pawns */
+
+function setTree(raw, fen) {
+  if (!raw || !raw.nodes || !raw.nodes.length) { nodes = null; treeMeta = null; $("hud").innerHTML = ""; return; }
+  const ns = raw.nodes.map((a, i) => ({ i, parent: a[0], move: a[1], score: a[2], bound: a[3], visits: a[4], ply: a[5],
+                                       kids: [], key: "", san: "", fen: null, line: [], pv: false, w: 1 }));
+  for (const n of ns) if (n.parent >= 0) ns[n.parent].kids.push(n);
+  ns[0].fen = fen;
+  for (const n of ns) {
+    n.rs = rsValue(n);
+    if (n.i === 0) continue;
+    const p = ns[n.parent];
+    n.key = p.key + "/" + n.move;
+    let san = n.move, nf = p.fen;
+    try {
+      const c = new Chess(p.fen);
+      const m = c.move({ from: n.move.slice(0, 2), to: n.move.slice(2, 4), promotion: n.move[4] });
+      if (m) { san = m.san; nf = c.fen(); }
+    } catch (e) {}
+    n.san = san; n.fen = nf; n.line = p.line.concat([san]);
+  }
+  for (let i = ns.length - 1; i >= 0; i--) {      /* number of lines below each node (children have higher index) */
+    const n = ns[i]; n.w = n.kids.length ? n.kids.reduce((a, k) => a + k.w, 0) : 1;
+  }
+  for (const n of ns) {                            /* best move first: the side that moves at this node picks */
+    const good = n.ply % 2 === 0 ? 1 : -1;
+    n.kids.sort((a, b) => (b.rs - a.rs) * good || (a.bound - b.bound));
+  }
+  for (let n = ns[0]; n; n = n.kids[0]) n.pv = true;   /* main line: follow the best-looking child */
+  nodes = ns; treeMeta = { depth: raw.depth, score: raw.score, fen };
+  layoutTree();
+  const sc = Math.abs(raw.score) > MATE_LIMIT ? (raw.score > 0 ? "Vx sees a forced mate" : "Vx sees it is getting mated")
+           : "score " + (raw.score > 0 ? "+" : "") + (raw.score / 100).toFixed(2);
+  $("hud").innerHTML = "Depth <b>" + raw.depth + "</b> &middot; " + sc + "<br>" + ns.length + " lines drawn";
+}
+
+const RINGS = [0, 0.26, 0.5, 0.72, 0.92];
+function layoutTree() {
+  const cx = W / 2, cy = H / 2, R = Math.max(80, Math.min(W, H) / 2 - 40);
+  const root = nodes[0];
+  const place = (n, a0, a1) => {
+    n.ang = (a0 + a1) / 2;
+    n.tx = n.i === 0 ? cx : cx + Math.cos(n.ang) * R * RINGS[n.ply];
+    n.ty = n.i === 0 ? cy : cy + Math.sin(n.ang) * R * RINGS[n.ply];
+    n.tr = n.i === 0 ? 20 : 2.5 + 2.1 * Math.log10(n.visits + 1);
+    if (!n.kids.length) return;
+    const wt = n.i === 0 ? k => 1 + Math.sqrt(k.w) : k => Math.sqrt(k.w);   /* wider slice for lines that got more attention */
+    let total = 0; for (const k of n.kids) total += wt(k);
+    let a = a0;
+    for (const k of n.kids) { const span = (a1 - a0) * wt(k) / total; place(k, a, a + span); a += span; }
+  };
+  place(root, -Math.PI / 2, 1.5 * Math.PI);
+  const keep = new Set();
+  for (const n of nodes) {
+    keep.add(n.key);
+    let v = view.get(n.key);
+    if (!v) {
+      const pv = n.i === 0 ? null : view.get(nodes[n.parent].key);
+      v = { x: pv ? pv.x : cx, y: pv ? pv.y : cy, r: 0, a: 0 };
+      view.set(n.key, v);
+    }
+  }
+  for (const k of [...view.keys()]) if (!keep.has(k)) view.delete(k);
+}
+
+function mixc(a, b, t) { return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]; }
+function scoreColor(rs) {
+  const t = (clampView(rs) + 150) / 300;
+  const c = t < 0.5 ? mixc([255, 140, 40], [235, 235, 235], t * 2) : mixc([235, 235, 235], [40, 225, 255], (t - 0.5) * 2);
+  return "rgb(" + c.map(Math.round).join(",") + ")";
+}
+
+function frame() {
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  if (!nodes) {
+    ctx.fillStyle = "#c9c9c9"; ctx.font = "18px system-ui, sans-serif"; ctx.textAlign = "center";
+    ctx.fillText("Vx's search tree will appear here while it thinks.", W / 2, H / 2 - 8);
+    ctx.fillText("Each circle is a position, each line is a move.", W / 2, H / 2 + 20);
+    requestAnimationFrame(frame); return;
+  }
+  for (const n of nodes) {
+    const v = view.get(n.key); if (!v) continue;
+    v.x += (n.tx - v.x) * 0.2; v.y += (n.ty - v.y) * 0.2; v.r += (n.tr - v.r) * 0.2; v.a += (1 - v.a) * 0.15;
+  }
+  const onPath = new Set();
+  for (let n = hover; n; n = n.i === 0 ? null : nodes[n.parent]) onPath.add(n.i);
+  /* lines first, then circles on top */
+  for (const pass of [0, 1, 2]) {
+    for (const n of nodes) {
+      if (n.i === 0) continue;
+      const hot = pass === 0 ? !n.pv && !onPath.has(n.i) : pass === 1 ? n.pv && !onPath.has(n.i) : onPath.has(n.i);
+      if (!hot) continue;
+      const v = view.get(n.key), p = view.get(nodes[n.parent].key);
+      ctx.globalAlpha = Math.min(v.a, 1) * (pass === 0 ? 0.55 : 1);
+      ctx.strokeStyle = pass === 2 ? "#ffffff" : pass === 1 ? "#ffd60a" : "#9a9a9a";
+      ctx.lineWidth = pass === 0 ? 0.8 + 0.45 * Math.log10(n.visits + 1) : 3 + 0.3 * Math.log10(n.visits + 1);
+      ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(v.x, v.y); ctx.stroke();
+    }
+  }
+  ctx.globalAlpha = 1;
+  for (const n of nodes) {
+    const v = view.get(n.key); if (!v) continue;
+    ctx.globalAlpha = Math.min(v.a, 1);
+    const col = scoreColor(n.rs);
+    ctx.beginPath(); ctx.arc(v.x, v.y, Math.max(v.r, 0.1), 0, 7);
+    if (n.i === 0) { ctx.fillStyle = "#2c2c2c"; ctx.fill(); ctx.lineWidth = 3; ctx.strokeStyle = "#ffd60a"; ctx.stroke(); }
+    else if (n.bound === 0) { ctx.fillStyle = col; ctx.fill(); }
+    else { ctx.fillStyle = "#2c2c2c"; ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = col; ctx.stroke(); }
+    if (n.pv && n.i !== 0) { ctx.lineWidth = 2.5; ctx.strokeStyle = "#ffd60a"; ctx.beginPath(); ctx.arc(v.x, v.y, v.r + 2.5, 0, 7); ctx.stroke(); }
+    if (n === hover) { ctx.lineWidth = 3; ctx.strokeStyle = "#ffffff"; ctx.beginPath(); ctx.arc(v.x, v.y, v.r + 3, 0, 7); ctx.stroke(); }
+  }
+  ctx.globalAlpha = 1;
+  ctx.font = "bold 14px system-ui, sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillStyle = "#fff"; ctx.fillText("Vx", view.get("").x, view.get("").y);
+  /* labels: the main line, the best few first moves and the big circles */
+  const first = nodes[0].kids.slice(0, 3);
+  ctx.font = "bold 12px system-ui, sans-serif"; ctx.lineJoin = "round";
+  for (const n of nodes) {
+    if (n.i === 0) continue;
+    const v = view.get(n.key);
+    if (!(n.pv || n === hover || first.includes(n) || (n.tr >= 8 && n.ply <= 1))) continue;
+    const ox = Math.cos(n.ang) * (v.r + 14), oy = Math.sin(n.ang) * (v.r + 14);
+    ctx.globalAlpha = Math.min(v.a, 1);
+    ctx.lineWidth = 4; ctx.strokeStyle = "#202020"; ctx.strokeText(n.san, v.x + ox, v.y + oy);
+    ctx.fillStyle = n.pv ? "#ffd60a" : "#f4f4f4"; ctx.fillText(n.san, v.x + ox, v.y + oy);
+  }
+  ctx.globalAlpha = 1;
+  requestAnimationFrame(frame);
+}
+
+function fmtLine(n, fen) {
+  const parts = fen.split(" "); let side = parts[1], num = parseInt(parts[5]) || 1, out = "";
+  n.line.forEach((s, i) => {
+    if (side === "w") out += num + ". ";
+    else if (i === 0) out += num + "... ";
+    out += s + " ";
+    if (side === "b") num++;
+    side = side === "w" ? "b" : "w";
+  });
+  return out.trim();
+}
+
+canvas.addEventListener("mousemove", e => {
+  if (!nodes) return;
+  const r = canvas.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
+  let best = null, bd = 1e9;
+  for (const n of nodes) {
+    const v = view.get(n.key); if (!v) continue;
+    const d = Math.hypot(v.x - mx, v.y - my);
+    if (d < Math.max(v.r + 5, 9) && d < bd) { best = n; bd = d; }
+  }
+  hover = best;
+  const tip = $("tip");
+  if (!best || best.i === 0) { tip.style.display = "none"; if (best) hover = null; return; }
+  const mate = Math.abs(best.score) > MATE_LIMIT;
+  const sc = mate ? (best.rs > 0 ? "forced mate for Vx" : "forced mate against Vx") : (best.rs > 0 ? "+" : "") + (best.rs / 100).toFixed(2) + " for Vx";
+  tip.innerHTML = "<b>" + fmtLine(best, treeMeta.fen) + "</b><br>score: " + sc +
+    "<br>" + (best.bound === 0 ? "searched fully: exact score" : "cut off early: it was enough to show this line is not the best (alpha-beta cut)") +
+    "<br>positions searched below: " + best.visits.toLocaleString();
+  tip.style.display = "block";
+  const rr = $("right").getBoundingClientRect();
+  let tx = e.clientX - rr.left + 16, ty = e.clientY - rr.top + 16;
+  if (tx + 350 > rr.width) tx = e.clientX - rr.left - 356;
+  if (ty + 120 > rr.height) ty = e.clientY - rr.top - 120;
+  tip.style.left = tx + "px"; tip.style.top = ty + "px";
+});
+canvas.addEventListener("mouseleave", () => { hover = null; $("tip").style.display = "none"; });
+
+/* ------------------------------------------------------------------ controls */
+async function newGame() {
+  gameId++;                                   /* stops any wait loop that is still running */
+  setStatus("Starting a new game...");
+  for (let i = 0; i < 300; i++) {             /* the engine cannot be interrupted: wait until it has answered */
+    try { const s = await (await fetch("/state?seen=" + seenSeq)).json(); if (!s.thinking && !busy) break; } catch (e) {}
+    await sleep(100);
+  }
+  try { await fetch("/newgame", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }); } catch (e) {}
+  game = new Chess(); selected = null; targets = new Set(); lastMove = null; paused = false;
+  nodes = null; view.clear(); $("hud").innerHTML = ""; $("pause").textContent = "Pause";
+  flipped = mode === "black";
+  drawBoard(); renderMoves();
+  if (userTurn()) setStatus("<b>Your move.</b> Click a piece, then a highlighted square.");
+  else maybeAskEngine();
+}
+
+$("mode").addEventListener("change", () => { mode = $("mode").value; $("pause").style.display = mode === "watch" ? "" : "none"; newGame(); });
+$("newgame").addEventListener("click", newGame);
+$("flip").addEventListener("click", () => { flipped = !flipped; drawBoard(); });
+$("pause").addEventListener("click", () => {
+  paused = !paused; $("pause").textContent = paused ? "Resume" : "Pause";
+  if (!paused) maybeAskEngine();
+});
+$("time").addEventListener("input", () => { $("timeval").textContent = parseFloat($("time").value).toFixed(1) + " s"; });
+
+resizeCanvas(); drawBoard(); renderMoves(); requestAnimationFrame(frame);
+setStatus("<b>Your move.</b> Click a piece, then a highlighted square.");
+</script>
+</body>
+</html>

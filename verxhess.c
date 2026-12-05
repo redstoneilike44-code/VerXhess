@@ -887,8 +887,24 @@ static int has_pieces(int side) {   /* anything besides pawns and king? (null mo
     return (pos.bitboards[N + o] | pos.bitboards[B + o] | pos.bitboards[R + o] | pos.bitboards[Q + o]) != 0;
 }
 
+/* ---------------------------------------------------------------------
+   Search tree recorder. It only WATCHES the search and never changes it.
+   When the option ShowTree is on, the top plies of the tree the search really walked
+   (each position with the score it got and how many nodes were spent below it) are
+   written out after every finished depth, for the live tree map in tools/viewer.
+   To keep the picture readable it keeps every first move, the first 8 replies to each,
+   the first 4 answers to each of those, and the first 2 after that.
+   --------------------------------------------------------------------- */
+#define TREE_MAX 1400
+#define TREE_PLY 4
+typedef struct { int parent, kid, sib, move, score, bound, visits, ply, nkids; } TNode;
+static TNode tree[TREE_MAX];
+static int tree_n, tree_on, tree_last_move, tree_stack[TREE_PLY + 1];
+
+int negamax(int alpha, int beta, int depth);
+
 /* Negamax alpha-beta: the score is always from the point of view of the side to move. */
-int negamax(int alpha, int beta, int depth) {
+int negamax_inner(int alpha, int beta, int depth) {
     if ((nodes & 2047) == 0) check_time();
     if (ply && (pos.halfmove >= 100 || is_repetition())) return 0;
     if (ply >= MAX_PLY - 1) return evaluate();
@@ -912,7 +928,7 @@ int negamax(int alpha, int beta, int depth) {
         if (pos.enpassant != NO_SQ) { pos.hash ^= ep_keys[pos.enpassant]; pos.enpassant = NO_SQ; }
         rep_table[rep_count++] = backup.hash;
         ply++;
-        int score = -negamax(-beta, -beta + 1, depth - 3);
+        int score = -(tree_last_move = 0, negamax(-beta, -beta + 1, depth - 3));
         ply--; rep_count--;
         pos = backup;
         if (stopped) return 0;
@@ -956,7 +972,7 @@ int negamax(int alpha, int beta, int depth) {
 
         ply++;
         int score;
-        if (legal == 1) score = -negamax(-beta, -alpha, depth - 1);
+        if (legal == 1) score = -(tree_last_move = m, negamax(-beta, -alpha, depth - 1));
         else {
             /* Late move reductions: moves sorted late are rarely best, so search them less deep first.
                If one surprises us, it gets a full-depth search after all. */
@@ -968,11 +984,11 @@ int negamax(int alpha, int beta, int depth) {
                 if (reduction > depth - 2) reduction = depth - 2;
                 if (reduction < 1) reduction = 1;
             }
-            score = -negamax(-alpha - 1, -alpha, depth - 1 - reduction);      /* cheap, maybe reduced */
+            score = -(tree_last_move = m, negamax(-alpha - 1, -alpha, depth - 1 - reduction));      /* cheap, maybe reduced */
             if (reduction && score > alpha)
-                score = -negamax(-alpha - 1, -alpha, depth - 1);              /* surprise: full depth */
+                score = -(tree_last_move = m, negamax(-alpha - 1, -alpha, depth - 1));              /* surprise: full depth */
             if (score > alpha && score < beta)
-                score = -negamax(-beta, -alpha, depth - 1);                   /* really better: full window */
+                score = -(tree_last_move = m, negamax(-beta, -alpha, depth - 1));                   /* really better: full window */
         }
         ply--; rep_count--;
         pos = backup;
@@ -1001,6 +1017,50 @@ int negamax(int alpha, int beta, int depth) {
     if (legal == 0) return in_check ? -MATE + ply : 0;   /* checkmate or stalemate */
     tt_store(depth, best, alpha > old_alpha ? TT_EXACT : TT_UPPER, best_move);
     return best;
+}
+
+int negamax(int alpha, int beta, int depth) {
+    if (!tree_on || ply > TREE_PLY) return negamax_inner(alpha, beta, depth);
+    int mv = tree_last_move, idx = -1;
+    if (ply == 0) {                          /* a new root search: start a fresh tree */
+        tree_n = 1;
+        tree[0] = (TNode){ -1, -1, -1, 0, 0, 0, 0, 0, 0 };
+        idx = 0;
+    } else {
+        int par = tree_stack[ply - 1];
+        if (par >= 0 && mv) {                /* (null-move searches have no move and are left out) */
+            for (int k = tree[par].kid; k >= 0; k = tree[k].sib)
+                if (tree[k].move == mv) { idx = k; break; }   /* same move searched again (re-search) */
+            int cap = ply == 1 ? 1000 : ply == 2 ? 8 : ply == 3 ? 4 : 2;
+            if (idx < 0 && tree[par].nkids < cap && tree_n < TREE_MAX) {
+                idx = tree_n++;
+                tree[idx] = (TNode){ par, -1, tree[par].kid, mv, 0, 0, 0, ply, 0 };
+                tree[par].kid = idx; tree[par].nkids++;
+            }
+        }
+    }
+    tree_stack[ply] = idx;
+    long long n0 = nodes;
+    int s = negamax_inner(alpha, beta, depth);
+    if (idx >= 0 && !stopped) {
+        tree[idx].score = s;
+        tree[idx].bound = s >= beta ? 1 : (s <= alpha ? 2 : 0);   /* 1 = cut early (at least this good), 2 = no better than */
+        long long v = (long long)tree[idx].visits + (nodes - n0) + 1;
+        tree[idx].visits = v > 2000000000LL ? 2000000000 : (int)v;
+    }
+    return s;
+}
+
+static void emit_tree(int depth, int score) {
+    char buf[8];
+    printf("info string vxtree {\"depth\":%d,\"score\":%d,\"nodes\":[", depth, score);
+    for (int i = 0; i < tree_n; i++) {
+        if (tree[i].move) move_to_uci(tree[i].move, buf); else buf[0] = 0;
+        printf("%s[%d,\"%s\",%d,%d,%d,%d]", i ? "," : "", tree[i].parent, buf,
+               i == 0 ? score : tree[i].score, i == 0 ? 0 : tree[i].bound, tree[i].visits, tree[i].ply);
+    }
+    printf("]}\n");
+    fflush(stdout);
 }
 
 /* Iterative deepening: search depth 1, 2, 3 ... until the time is used up. */
@@ -1037,6 +1097,7 @@ void search_position(int max_depth) {
         else if (score < -MATE_BOUND) printf("info depth %d score mate %d nodes %lld time %.0f pv %s\n", depth, -(MATE + score) / 2, nodes, elapsed, buf);
         else                          printf("info depth %d score cp %d nodes %lld time %.0f pv %s\n", depth, score, nodes, elapsed, buf);
         fflush(stdout);
+        if (tree_on) emit_tree(depth, score);
         if (time_set && now_ms() > soft_time) break;     /* next depth would likely not finish */
         if (score > MATE_BOUND || score < -MATE_BOUND) break;   /* found a forced mate */
     }
@@ -1126,11 +1187,14 @@ void uci_loop(void) {
     rep_count = 0;
     while (fgets(line, sizeof(line), stdin)) {
         if (strncmp(line, "uci", 3) == 0 && (line[3] == '\n' || line[3] == 0 || line[3] == '\r')) {
-            printf("id name VerXhess 6\nid author Claude and you\nuciok\n"); fflush(stdout);
+            printf("id name VerXhess 6\nid author Claude and you\n"
+                   "option name ShowTree type check default false\nuciok\n"); fflush(stdout);
         } else if (strncmp(line, "isready", 7) == 0) {
             printf("readyok\n"); fflush(stdout);
         } else if (strncmp(line, "ucinewgame", 10) == 0) {
             tt_clear(); parse_fen(START_FEN); rep_count = 0;
+        } else if (strncmp(line, "setoption", 9) == 0) {
+            if (strstr(line, "ShowTree")) tree_on = strstr(line, "true") != NULL;
         } else if (strncmp(line, "position", 8) == 0) {
             uci_position(line);
         } else if (strncmp(line, "go", 2) == 0) {
