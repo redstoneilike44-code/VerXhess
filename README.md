@@ -41,14 +41,17 @@ There is no official rating. In its own testing (cutechess-cli, many games on on
 
 ## Live tree viewer
 
-`tools/viewer.py` lets you play against Vx in your browser while a map of its search tree is drawn live. It needs only Python 3.
+`tools/viewer.py` opens VerXhess as a small app: you play against Vx in its own window while a map of its search tree is drawn live. It needs only Python 3.
 
 ```
 make
 python3 tools/viewer.py
+python3 tools/viewer.py --install-launcher
 ```
 
-Then open http://localhost:8000 if it does not open by itself. Each circle is a position the engine searched and each line is a move. Bigger circles mean more positions searched below them, color shows who is better (cyan is good for Vx, orange is bad), a filled circle is an exact score and a ring is a line that was cut off early by alpha-beta, and the yellow line is Vx's main line. Hover over a circle to see the line and its score. You can also choose to watch Vx play itself.
+The last command is optional and adds VerXhess, with its logo, to your Linux application menu. The window is a Chromium-style app window (Chromium, Chrome, Brave, Edge or Vivaldi, whichever is installed), or a pywebview window if that package is installed. If neither exists, your normal browser opens the page (`--browser` forces this). Closing the window stops the viewer.
+
+Each circle is a position the engine searched and each line is a move. Bigger circles mean more positions searched below them, color shows who is better (cyan is good for Vx, orange is bad), a filled circle is an exact score and a ring is a line that was cut off early by alpha-beta, and the yellow line is Vx's main line. Hover over a circle to see the line and its score. You can also choose to watch Vx play itself.
 
 The engine produces the data itself: with the UCI option `ShowTree` set to true it prints `info string vxtree {...}` after every finished depth. The option is off by default and does not change the search.
 

@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
 """VerXhess live viewer.
 
-Starts the engine, serves a web page on http://localhost:8000 and lets you play against
-Vx while a map of its search tree is drawn live. Only needs Python 3 (no extra packages).
+Starts the engine and opens a window where you can play against Vx while a map of its
+search tree is drawn live. Only needs Python 3 (no extra packages).
 
-    make                       (build the engine first, in the folder above)
-    python3 tools/viewer.py    (then open http://localhost:8000 if it does not open by itself)
+    make                                   (build the engine first, in the folder above)
+    python3 tools/viewer.py                (opens the app window)
+    python3 tools/viewer.py --install-launcher   (adds VerXhess to your application menu)
 
-Options:  --engine PATH   --port N   --no-browser
+The window is a Chromium-style "app window" (Chromium, Chrome, Brave, Edge or Vivaldi, whichever
+is installed) or, if there is none, a pywebview window if that package is installed. Otherwise
+your normal browser opens the page. Closing the window stops the viewer.
+
+Options:  --engine PATH   --port N   --browser (use a normal browser tab)   --no-window
 """
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -124,6 +130,60 @@ class Engine:
             self.proc.kill()
 
 
+APP_BROWSERS = ["chromium", "chromium-browser", "google-chrome-stable", "google-chrome", "brave",
+                "brave-browser", "microsoft-edge-stable", "microsoft-edge", "vivaldi", "vivaldi-stable"]
+
+
+def find_app_browser():
+    for name in APP_BROWSERS:
+        path = shutil.which(name)
+        if path:
+            return path
+    return None
+
+
+def open_app_window(url):
+    """Open the page in its own window. Returns a Popen that ends when the window is closed,
+    the string 'webview' if pywebview should be used, or None to fall back to a browser tab."""
+    exe = find_app_browser()
+    if exe:
+        profile = os.path.join(os.path.expanduser("~"), ".cache", "verxhess-app")
+        cmd = [exe, "--app=" + url, "--user-data-dir=" + profile, "--window-size=1500,920",
+               "--class=VerXhess", "--no-first-run", "--no-default-browser-check"]
+        try:
+            return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+    try:
+        import webview  # noqa: F401  (optional package: pywebview)
+        return "webview"
+    except ImportError:
+        return None
+
+
+def install_launcher():
+    """Create an entry in the application menu (Linux desktops: KDE, GNOME, ...)."""
+    folder = os.path.join(os.path.expanduser("~"), ".local", "share", "applications")
+    os.makedirs(folder, exist_ok=True)
+    script = os.path.abspath(__file__)
+    icon = os.path.join(ROOT, "assets", "icon-512.png")
+    path = os.path.join(folder, "verxhess.desktop")
+    with open(path, "w") as f:
+        f.write("[Desktop Entry]\nType=Application\nName=VerXhess\n"
+                "Comment=Play the VerXhess chess engine and watch it think\n"
+                'Exec=%s "%s"\nIcon=%s\nTerminal=false\nCategories=Game;BoardGame;\n'
+                "StartupWMClass=VerXhess\n" % (sys.executable, script, icon))
+    os.chmod(path, 0o755)
+    print("Launcher written to " + path)
+    print("Search for 'VerXhess' in your application menu.")
+
+
+def notify(text):
+    print(text)
+    if shutil.which("notify-send"):
+        subprocess.run(["notify-send", "VerXhess", text])
+
+
 ENGINE = None
 FILES = {
     "/": ("viewer.html", "text/html; charset=utf-8", HERE),
@@ -202,32 +262,56 @@ def main():
     args = sys.argv[1:]
     engine_path = os.path.join(ROOT, "verxhess")
     port = 8000
-    open_browser = True
+    window = True          # open an app window
+    use_tab = False        # open a normal browser tab instead
     i = 0
     while i < len(args):
         if args[i] == "--engine" and i + 1 < len(args):
             engine_path = args[i + 1]; i += 1
         elif args[i] == "--port" and i + 1 < len(args):
             port = int(args[i + 1]); i += 1
-        elif args[i] == "--no-browser":
-            open_browser = False
+        elif args[i] in ("--no-browser", "--no-window"):
+            window = False
+        elif args[i] == "--browser":
+            use_tab = True
+        elif args[i] == "--install-launcher":
+            install_launcher(); return 0
         else:
             print(__doc__); return 1
         i += 1
+    if not os.path.isfile(engine_path) and os.path.isfile(os.path.join(ROOT, "Makefile")) and shutil.which("make"):
+        print("Building the engine...")
+        subprocess.run(["make", "-C", ROOT], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if not os.path.isfile(engine_path):
-        print("Engine not found at %s. Build it first with: make" % engine_path)
+        notify("Engine not found at %s. Build it first with: make" % engine_path)
         return 1
     ENGINE = Engine(engine_path)
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     url = "http://localhost:%d" % port
     print("VerXhess viewer running at %s  (Ctrl+C to stop)" % url)
-    if open_browser:
-        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
     try:
-        server.serve_forever()
+        handle = None
+        if window and not use_tab:
+            handle = open_app_window(url)
+        if handle == "webview":
+            import webview
+            webview.create_window("VerXhess", url, width=1500, height=920)
+            webview.start()                       # returns when the window is closed
+        elif handle is not None:
+            handle.wait()                         # returns when the window is closed
+        else:
+            if window:
+                if not use_tab:
+                    print("No Chromium-style browser or pywebview found, opening your normal browser.")
+                threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+            while server_thread.is_alive():
+                server_thread.join(1.0)
     except KeyboardInterrupt:
         pass
     finally:
+        server.shutdown()
         ENGINE.close()
     return 0
 
