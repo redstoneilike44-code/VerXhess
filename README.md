@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/logo.png" alt="VerXhess" width="480"></p>
+<p align="center"><img src="assets/logo7.png" alt="VerXhess" width="480"></p>
 
 # VerXhess
 
