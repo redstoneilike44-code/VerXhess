@@ -39,6 +39,11 @@
 #include <sys/time.h>
 #include <pthread.h>
 
+/* Search features that were tested and proved stronger are switched on here. */
+#ifndef USE_SEE
+#define USE_SEE 1
+#endif
+
 /* Every search thread has its own copy of the board and search tables. */
 #define TLS _Thread_local
 
@@ -772,6 +777,11 @@ double stop_time, soft_time, search_start;
 TLS int killers[2][MAX_PLY];
 TLS int history_score[12][64];
 TLS int root_best, root_prev_best;
+/* Optional search features, switched on at build time with -DUSE_<NAME> (so each can be tested alone):
+   SEE LMP HMALUS IMPROVING NMEVAL NMR QTT COUNTER */
+TLS int eval_stack[MAX_PLY];          /* static evaluation at each ply (for the 'improving' test) */
+TLS int counter_move[12][64];         /* the reply that refuted the previous move last time */
+TLS int cm_cur;                       /* counter move of the node being searched */
 /* Late move reductions grow with depth and with how late the move comes:
    reduction = 0.75 + ln(depth) * ln(move number) / 2.25 (a formula many strong engines use) */
 int lmr_table[64][64];
@@ -807,6 +817,13 @@ static int score_from_tt(int s) { return s > MATE_BOUND ? s - ply : s < -MATE_BO
 /* data layout: move 24 bits | score+65536 18 bits | depth 8 bits | flag 2 bits */
 void tt_store(int depth, int score, int flag, int move) {
     TTEntry *e = &tt[pos.hash % tt_size];
+#ifdef USE_QTT
+    if (depth <= 0) {                    /* a quiescence result never replaces a real search result */
+        U64 old = e->data;
+        if (old && ((old >> 42) & 0xFF) >= 1) return;
+    }
+    if (depth < 0) depth = 0;
+#endif
     if (depth > 255) depth = 255;
     U64 data = (U64)(move & 0xFFFFFF) | ((U64)(score_to_tt(score) + 65536) << 24)
              | ((U64)depth << 42) | ((U64)flag << 50);
@@ -848,17 +865,81 @@ static int piece_on(int sq) {
     return -1;
 }
 
+#ifdef USE_SEE
+static U64 attackers_to(int sq, U64 occ) {
+    return (pawn_attacks[black][sq] & pos.bitboards[P]) | (pawn_attacks[white][sq] & pos.bitboards[p])
+         | (knight_attacks[sq] & (pos.bitboards[N] | pos.bitboards[n]))
+         | (king_attacks[sq] & (pos.bitboards[K] | pos.bitboards[k]))
+         | (bishop_attacks(sq, occ) & (pos.bitboards[B] | pos.bitboards[Q] | pos.bitboards[b] | pos.bitboards[q]))
+         | (rook_attacks(sq, occ) & (pos.bitboards[R] | pos.bitboards[Q] | pos.bitboards[r] | pos.bitboards[q]));
+}
+
+/* Static exchange evaluation: after all the captures and recaptures on the target square,
+   does the side making move m come out at least 'threshold' ahead? (pins are ignored) */
+int see_ge(int m, int threshold) {
+    if (m_promo(m) || m_castle(m)) return 0 >= threshold;
+    int from = m_src(m), to = m_tgt(m);
+    int vp = m_ep(m) ? P : piece_on(to);
+    int swap = (vp < 0 ? 0 : piece_value[vp % 6]) - threshold;
+    if (swap < 0) return 0;
+    swap = piece_value[m_piece(m) % 6] - swap;
+    if (swap <= 0) return 1;
+    U64 occ = pos.occupancies[both] ^ (1ULL << from) ^ (1ULL << to);
+    if (m_ep(m)) occ ^= 1ULL << (pos.side == white ? to + 8 : to - 8);
+    U64 bq = pos.bitboards[B] | pos.bitboards[Q] | pos.bitboards[b] | pos.bitboards[q];
+    U64 rq = pos.bitboards[R] | pos.bitboards[Q] | pos.bitboards[r] | pos.bitboards[q];
+    U64 attackers = attackers_to(to, occ) & occ;
+    int stm = pos.side, res = 1;
+    for (;;) {
+        stm ^= 1;
+        attackers &= occ;
+        U64 mine = attackers & pos.occupancies[stm], bb;
+        if (!mine) break;
+        res ^= 1;
+        int o = stm * 6;
+        if ((bb = mine & pos.bitboards[P + o])) {
+            if ((swap = piece_value[P] - swap) < res) break;
+            occ ^= bb & -bb;
+            attackers |= bishop_attacks(to, occ) & bq;
+        } else if ((bb = mine & pos.bitboards[N + o])) {
+            if ((swap = piece_value[N] - swap) < res) break;
+            occ ^= bb & -bb;
+        } else if ((bb = mine & pos.bitboards[B + o])) {
+            if ((swap = piece_value[B] - swap) < res) break;
+            occ ^= bb & -bb;
+            attackers |= bishop_attacks(to, occ) & bq;
+        } else if ((bb = mine & pos.bitboards[R + o])) {
+            if ((swap = piece_value[R] - swap) < res) break;
+            occ ^= bb & -bb;
+            attackers |= rook_attacks(to, occ) & rq;
+        } else if ((bb = mine & pos.bitboards[Q + o])) {
+            if ((swap = piece_value[Q] - swap) < res) break;
+            occ ^= bb & -bb;
+            attackers |= (bishop_attacks(to, occ) & bq) | (rook_attacks(to, occ) & rq);
+        } else
+            return (attackers & ~pos.occupancies[stm]) ? res ^ 1 : res;   /* the king recaptures only if nothing guards the square */
+    }
+    return res;
+}
+#endif
+
 /* Order moves: memory-table move first, then captures (big victim, small attacker first),
    promotions, "killer" moves that caused cutoffs before, then the rest by history. */
 static int score_move(int m, int tt_move) {
     if (m == tt_move) return 2000000;
     if (m_cap(m)) {
         int victim = m_ep(m) ? P : piece_on(m_tgt(m)) % 6;
+#ifdef USE_SEE
+        if (!m_promo(m) && !see_ge(m, 0)) return 100000 + 10 * piece_value[victim] - m_piece(m) % 6;   /* losing capture: after quiet moves with good history */
+#endif
         return 1000000 + 100 * piece_value[victim] / 10 - m_piece(m) % 6;
     }
     if (m_promo(m)) return 900000 + piece_value[m_promo(m) % 6];
     if (killers[0][ply] == m) return 800000;
     if (killers[1][ply] == m) return 700000;
+#ifdef USE_COUNTER
+    if (m == cm_cur) return 650000;
+#endif
     return history_score[m_piece(m)][m_tgt(m)];
 }
 
@@ -873,10 +954,17 @@ static void pick_best(MoveList *list, int *scores, int start) {
 int quiescence(int alpha, int beta) {
     if ((nodes & 2047) == 0) check_time();
     nodes++;
+#ifdef USE_QTT
+    int q_old_alpha = alpha;
+    if (beta - alpha == 1) { int tts, ttm; if (tt_probe(0, alpha, beta, &tts, &ttm)) return tts; }
+#endif
     int stand = evaluate();
     if (ply >= MAX_PLY - 1) return stand;
     if (stand >= beta) return stand;
     if (stand > alpha) alpha = stand;
+#ifdef USE_COUNTER
+    cm_cur = 0;
+#endif
 
     MoveList list; generate_moves(&list);
     int scores[256];
@@ -886,6 +974,9 @@ int quiescence(int alpha, int beta) {
         pick_best(&list, scores, i);
         int m = list.moves[i];
         if (!m_cap(m) && !m_promo(m)) continue;
+#ifdef USE_SEE
+        if (!m_promo(m) && !see_ge(m, 0)) continue;       /* a capture that loses material is not worth looking at */
+#endif
         Board backup = pos;
         if (!make_move(m)) continue;
         ply++;
@@ -895,8 +986,16 @@ int quiescence(int alpha, int beta) {
         if (stopped) return 0;
         if (score > best) best = score;
         if (score > alpha) alpha = score;
-        if (score >= beta) return score;
+        if (score >= beta) {
+#ifdef USE_QTT
+            tt_store(0, score, TT_LOWER, 0);
+#endif
+            return score;
+        }
     }
+#ifdef USE_QTT
+    tt_store(0, best, best > q_old_alpha ? TT_EXACT : TT_UPPER, 0);
+#endif
     return best;
 }
 
@@ -924,6 +1023,8 @@ int negamax(int alpha, int beta, int depth);
 
 /* Negamax alpha-beta: the score is always from the point of view of the side to move. */
 int negamax_inner(int alpha, int beta, int depth) {
+    int prev_move = ply ? tree_last_move : 0;          /* the move that led here (0 after a null move) */
+    (void)prev_move;
     if ((nodes & 2047) == 0) check_time();
     if (ply && (pos.halfmove >= 100 || is_repetition())) return 0;
     if (ply >= MAX_PLY - 1) return evaluate();
@@ -940,27 +1041,42 @@ int negamax_inner(int alpha, int beta, int depth) {
     if (depth <= 0) return quiescence(alpha, beta);
     nodes++;
 
+    /* Static evaluation of this position, used by the pruning tricks below. */
+    int static_eval = in_check ? -INF : evaluate();
+    eval_stack[ply] = static_eval;
+#ifdef USE_IMPROVING
+    int improving = ply >= 2 && eval_stack[ply - 2] != -INF && static_eval > eval_stack[ply - 2];
+#else
+    int improving = 0;
+#endif
+
     /* Null move: "if I pass and I'm still winning, this position is good enough". Saves lots of time. */
-    if (!in_check && !pv_node && depth >= 3 && ply && has_pieces(pos.side)) {
+    if (!in_check && !pv_node && depth >= 3 && ply && has_pieces(pos.side)
+#ifdef USE_NMEVAL
+        && static_eval >= beta
+#endif
+        ) {
+#ifdef USE_NMR
+        int nm_depth = depth - 4 - depth / 6;           /* reduce more when far from the horizon */
+#else
+        int nm_depth = depth - 3;
+#endif
         Board backup = pos;
         pos.side ^= 1; pos.hash ^= side_key;
         if (pos.enpassant != NO_SQ) { pos.hash ^= ep_keys[pos.enpassant]; pos.enpassant = NO_SQ; }
         rep_table[rep_count++] = backup.hash;
         ply++;
-        int score = -(tree_last_move = 0, negamax(-beta, -beta + 1, depth - 3));
+        int score = -(tree_last_move = 0, negamax(-beta, -beta + 1, nm_depth));
         ply--; rep_count--;
         pos = backup;
         if (stopped) return 0;
         if (score >= beta) return beta;
     }
 
-    /* Static evaluation of this position, used by the pruning tricks below. */
-    int static_eval = in_check ? -INF : evaluate();
-
     /* Reverse futility pruning: if we are already far above beta near the end of a line,
        the opponent will avoid this position anyway; no need to search it. */
     if (!pv_node && !in_check && depth <= 3 && beta < MATE_BOUND && beta > -MATE_BOUND
-        && static_eval - 120 * depth >= beta)
+        && static_eval - 120 * (depth - improving) >= beta)
         return static_eval;
 
     /* Futility pruning margins: how much a quiet move could possibly gain at depth 1, 2, 3. */
@@ -970,8 +1086,14 @@ int negamax_inner(int alpha, int beta, int depth) {
 
     MoveList list; generate_moves(&list);
     int scores[256];
+#ifdef USE_COUNTER
+    cm_cur = prev_move ? counter_move[m_piece(prev_move)][m_tgt(prev_move)] : 0;
+#endif
     for (int i = 0; i < list.count; i++) scores[i] = score_move(list.moves[i], tt_move);
 
+#ifdef USE_HMALUS
+    int quiets[64], nq = 0;
+#endif
     int legal = 0, best = -INF, best_move = 0, old_alpha = alpha;
     for (int i = 0; i < list.count; i++) {
         pick_best(&list, scores, i);
@@ -989,6 +1111,15 @@ int negamax_inner(int alpha, int beta, int depth) {
             continue;
         }
 
+#ifdef USE_LMP
+        /* Late move pruning: deep in the move list, near the leaves, quiet moves are very unlikely to matter. */
+        if (!pv_node && !in_check && quiet && !gives_check && depth <= 4 && best > -MATE_BOUND
+            && legal > (3 + depth * depth) / (2 - improving)) {
+            pos = backup; rep_count--;
+            continue;
+        }
+#endif
+
         ply++;
         int score;
         if (legal == 1) score = -(tree_last_move = m, negamax(-beta, -alpha, depth - 1));
@@ -1000,6 +1131,9 @@ int negamax_inner(int alpha, int beta, int depth) {
                 && m != killers[0][ply - 1] && m != killers[1][ply - 1]) {
                 reduction = lmr_table[depth < 64 ? depth : 63][legal < 64 ? legal : 63];
                 if (pv_node && reduction > 0) reduction--;      /* be more careful on the main line */
+#ifdef USE_IMPROVING
+                if (improving && reduction > 1) reduction--;
+#endif
                 if (reduction > depth - 2) reduction = depth - 2;
                 if (reduction < 1) reduction = 1;
             }
@@ -1012,6 +1146,9 @@ int negamax_inner(int alpha, int beta, int depth) {
         ply--; rep_count--;
         pos = backup;
         if (stopped) return 0;
+#ifdef USE_HMALUS
+        if (quiet && nq < 64) quiets[nq++] = m;
+#endif
 
         if (score > best) {
             best = score; best_move = m;
@@ -1023,6 +1160,16 @@ int negamax_inner(int alpha, int beta, int depth) {
                         killers[1][ply] = killers[0][ply];
                         killers[0][ply] = m;
                         history_score[m_piece(m)][m_tgt(m)] += depth * depth;
+#ifdef USE_HMALUS
+                        if (quiet) for (int j = 0; j < nq - 1; j++) {      /* the quiet moves tried before it failed */
+                            int *h = &history_score[m_piece(quiets[j])][m_tgt(quiets[j])];
+                            *h -= depth * depth;
+                            if (*h < -600000) *h = -600000;
+                        }
+#endif
+#ifdef USE_COUNTER
+                        if (prev_move) counter_move[m_piece(prev_move)][m_tgt(prev_move)] = m;
+#endif
                         if (history_score[m_piece(m)][m_tgt(m)] > 600000) {   /* keep below killers and captures */
                             for (int a = 0; a < 12; a++) for (int c = 0; c < 64; c++) history_score[a][c] /= 2;
                         }
@@ -1450,6 +1597,33 @@ int main(int argc, char **argv) {
     tt_init(64);
     if (argc >= 2 && strcmp(argv[1], "test") == 0) return run_tests();
     if (argc >= 2 && strcmp(argv[1], "evaltest") == 0) return eval_symmetry_test();
+#ifdef USE_SEE
+    if (argc >= 2 && strcmp(argv[1], "seetest") == 0) {
+        struct { const char *fen, *mv; int thr, expect; } t[] = {
+            { "k7/8/8/3p4/4P3/8/8/K7 w - - 0 1", "e4d5", 100, 1 },
+            { "k7/8/8/3p4/4P3/8/8/K7 w - - 0 1", "e4d5", 101, 0 },
+            { "k7/8/2p5/3p4/4P3/8/8/K7 w - - 0 1", "e4d5", 0, 1 },
+            { "k7/8/2p5/3p4/4P3/8/8/K7 w - - 0 1", "e4d5", 1, 0 },
+            { "k7/8/2p5/3p4/8/8/3Q4/K7 w - - 0 1", "d2d5", 0, 0 },
+            { "k7/8/2p5/3p4/8/8/3Q4/K7 w - - 0 1", "d2d5", -800, 1 },
+            { "k7/8/2p5/3p4/8/8/3Q4/K7 w - - 0 1", "d2d5", -799, 0 },
+            { "3r2k1/8/8/3p4/8/8/3R4/3R2K1 w - - 0 1", "d2d5", 100, 1 },      /* rook backed by a rook: wins the pawn */
+            { "3r2k1/3r4/8/3p4/8/8/3R4/6K1 w - - 0 1", "d2d5", 0, 0 },        /* Rxd5 Rxd5 loses the rook for a pawn */
+            { "k7/8/8/3n4/8/8/8/K2R4 w - - 0 1", "d1d5", 320, 1 },            /* free knight */
+            { "k7/8/4p3/3n4/8/8/8/K2R4 w - - 0 1", "d1d5", 0, 0 },            /* rook takes knight guarded by a pawn: R for N is -180 */
+            { "k7/8/4p3/3n4/8/8/8/K2R4 w - - 0 1", "d1d5", -180, 1 },
+        };
+        int bad = 0;
+        for (unsigned i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+            parse_fen(t[i].fen);
+            int m = parse_move(t[i].mv);
+            int got = m ? see_ge(m, t[i].thr) : -1;
+            if (got != t[i].expect) { printf("FAIL %u: %s %s thr %d got %d want %d\n", i, t[i].fen, t[i].mv, t[i].thr, got, t[i].expect); bad++; }
+        }
+        printf(bad ? "SEE TEST FAILED\n" : "SEE TEST PASSED\n");
+        return bad;
+    }
+#endif
     if (argc >= 2 && strcmp(argv[1], "magictest") == 0) return magic_test();
     if (argc >= 3 && strcmp(argv[1], "tune") == 0) return run_tuner(argv[2], argc >= 4 ? atoi(argv[3]) : 1000);
     if (argc >= 2 && strcmp(argv[1], "hashtest") == 0) {
