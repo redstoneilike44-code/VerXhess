@@ -22,7 +22,7 @@ Or by hand: `gcc -O2 -Wall -o verxhess verxhess.c -lm -pthread`
 ## Use
 
 - `./verxhess` with no arguments talks UCI. Add that file as an engine in your GUI.
-- UCI options: `Threads` (1 to 64, default 1) searches on several CPU cores at once (Lazy SMP: the threads share one hash table), `Hash` (megabytes, default 64) sets the size of the hash table, and `ShowTree` feeds the live tree viewer.
+- UCI options: `Threads` (1 to 64, default 1) searches on several CPU cores at once (Lazy SMP: the threads share one hash table), `Hash` (megabytes, default 64) sets the size of the hash table, `Signature` (on by default) makes it always open with a knight move, 1.Nf3 as White and 1...Nf6 as Black, and `ShowTree` feeds the live tree viewer.
 - `./verxhess perft 5` counts move sequences to a given depth.
 - `./verxhess tune <data> [rounds]` runs the Texel tuner on a file of positions (see below).
 

@@ -1354,9 +1354,13 @@ int parse_move(const char *text) {
     return 0;
 }
 
+int signature = 1;      /* UCI option Signature: always open with a knight move */
+int sig_ply = -1;       /* half-moves played since the start position (-1 = unknown, position came from a FEN) */
+
 void uci_position(char *line) {
     char *moves = strstr(line, " moves ");
-    if (strncmp(line, "position startpos", 17) == 0) parse_fen(START_FEN);
+    sig_ply = -1;
+    if (strncmp(line, "position startpos", 17) == 0) { parse_fen(START_FEN); sig_ply = 0; }
     else {
         char *fen = strstr(line, "fen ");
         if (!fen) return;
@@ -1376,12 +1380,22 @@ void uci_position(char *line) {
             if (!m) break;
             rep_table[rep_count++] = pos.hash;
             make_move(m);
+            if (sig_ply >= 0) sig_ply++;
             while (*t && *t != ' ') t++;
         }
     }
 }
 
 void uci_go(char *line) {
+    /* Signature opening: 1.Nf3 as White, 1...Nf6 as Black (only as the very first move of a game). */
+    if (signature && ((sig_ply == 0 && pos.side == white) || (sig_ply == 1 && pos.side == black))) {
+        const char *mv = sig_ply == 0 ? "g1f3" : "g8f6";
+        if (parse_move(mv)) {
+            printf("info string signature opening\nbestmove %s\n", mv);
+            fflush(stdout);
+            return;
+        }
+    }
     int depth = MAX_PLY - 1, movestogo = 30;
     double wtime = -1, btime = -1, winc = 0, binc = 0, movetime = -1;
     char *a;
@@ -1421,6 +1435,7 @@ void uci_loop(void) {
             printf("id name VerXhess 7\nid author Claude and you\n"
                    "option name Hash type spin default 64 min 1 max 4096\n"
                    "option name Threads type spin default 1 min 1 max 64\n"
+                   "option name Signature type check default true\n"
                    "option name ShowTree type check default false\nuciok\n"); fflush(stdout);
         } else if (strncmp(line, "isready", 7) == 0) {
             printf("readyok\n"); fflush(stdout);
@@ -1429,6 +1444,7 @@ void uci_loop(void) {
         } else if (strncmp(line, "setoption", 9) == 0) {
             char *val = strstr(line, "value");
             if (strstr(line, "ShowTree")) tree_on = strstr(line, "true") != NULL;
+            else if (strstr(line, "name Signature")) signature = strstr(line, "true") != NULL;
             else if (val && strstr(line, "name Threads")) {
                 num_threads = atoi(val + 5);
                 if (num_threads < 1) num_threads = 1;
