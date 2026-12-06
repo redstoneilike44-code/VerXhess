@@ -15,13 +15,14 @@ make
 make test
 ```
 
-Or by hand: `gcc -O2 -Wall -o verxhess verxhess.c -lm`
+Or by hand: `gcc -O2 -Wall -o verxhess verxhess.c -lm -pthread`
 
 `make test` runs the move generator against known perft numbers, the hashing, the evaluation symmetry and the magic bitboard checks. All of them should pass.
 
 ## Use
 
 - `./verxhess` with no arguments talks UCI. Add that file as an engine in your GUI.
+- UCI options: `Threads` (1 to 64, default 1) searches on several CPU cores at once (Lazy SMP: the threads share one hash table), `Hash` (megabytes, default 64) sets the size of the hash table, and `ShowTree` feeds the live tree viewer.
 - `./verxhess perft 5` counts move sequences to a given depth.
 - `./verxhess tune <data> [rounds]` runs the Texel tuner on a file of positions (see below).
 

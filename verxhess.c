@@ -24,7 +24,7 @@
  * stands on square n. Square 0 is a8, square 7 is h8, square 56 is a1, 63 is h1
  * (we read the board from the top left, like a FEN string).
  *
- * Build:   gcc -O2 -o verxhess verxhess.c -lm
+ * Build:   gcc -O2 -o verxhess verxhess.c -lm -pthread
  * Run:     ./verxhess            (prints the start position)
  *          ./verxhess perft 5    (counts all move sequences 5 half-moves deep)
  *          ./verxhess test       (checks the move generator against known numbers)
@@ -37,6 +37,10 @@
 #include <string.h>
 #include <stdint.h>
 #include <sys/time.h>
+#include <pthread.h>
+
+/* Every search thread has its own copy of the board and search tables. */
+#define TLS _Thread_local
 
 typedef uint64_t U64;
 
@@ -66,7 +70,7 @@ typedef struct {
     U64 hash;               /* fingerprint of the position (Zobrist hashing), for the memory table */
 } Board;
 
-Board pos;
+TLS Board pos;
 
 /* ---------- attack tables, built once at start ---------- */
 U64 pawn_attacks[2][64];
@@ -756,13 +760,18 @@ int eval_symmetry_test(void) {
 #define MATE_BOUND 48000
 #define MAX_PLY 128
 
-int ply;
-long long nodes;
-int stopped, time_set;
+TLS int ply;
+TLS long long nodes;
+TLS int my_tid;                       /* 0 = main thread, 1.. = helper threads */
+volatile int stopped;                 /* shared: any thread (or the clock) can stop them all */
+int time_set;
+int num_threads = 1;                  /* UCI option Threads */
+#define MAX_THREADS 64
+volatile long long shared_nodes[MAX_THREADS];   /* each helper reports its node count here */
 double stop_time, soft_time, search_start;
-int killers[2][MAX_PLY];
-int history_score[12][64];
-int root_best, root_prev_best;
+TLS int killers[2][MAX_PLY];
+TLS int history_score[12][64];
+TLS int root_best, root_prev_best;
 /* Late move reductions grow with depth and with how late the move comes:
    reduction = 0.75 + ln(depth) * ln(move number) / 2.25 (a formula many strong engines use) */
 int lmr_table[64][64];
@@ -772,13 +781,15 @@ void init_lmr(void) {
             lmr_table[d][m] = (int)(0.75 + log(d) * log(m) / 2.25);
 }   /* best root move: in this iteration, and in the previous one */
 
-U64 rep_table[2048];     /* fingerprints of earlier positions, to spot repetitions */
-int rep_count;
+TLS U64 rep_table[2048];     /* fingerprints of earlier positions, to spot repetitions */
+TLS int rep_count;
 
 /* Memory table (transposition table): remembers results for positions already searched. */
 enum { TT_EXACT, TT_UPPER, TT_LOWER };
-/* (score must be an int: mate scores like 49000 do not fit in a 'short', which only goes up to 32767) */
-typedef struct { U64 key; int move; int score; signed char depth; unsigned char flag; } TTEntry;
+/* The table is shared by all threads and has no locks. To stay safe when two threads write the
+   same entry at once, each entry is two 64-bit words: the data, and the fingerprint XOR the data.
+   If a torn write mixes two entries, the XOR check fails and the entry is simply ignored. */
+typedef struct { U64 key_x, data; } TTEntry;
 TTEntry *tt;
 size_t tt_size;
 
@@ -793,21 +804,27 @@ void tt_clear(void) { memset(tt, 0, tt_size * sizeof(TTEntry)); }
 static int score_to_tt(int s)   { return s > MATE_BOUND ? s + ply : s < -MATE_BOUND ? s - ply : s; }
 static int score_from_tt(int s) { return s > MATE_BOUND ? s - ply : s < -MATE_BOUND ? s + ply : s; }
 
+/* data layout: move 24 bits | score+65536 18 bits | depth 8 bits | flag 2 bits */
 void tt_store(int depth, int score, int flag, int move) {
     TTEntry *e = &tt[pos.hash % tt_size];
-    e->key = pos.hash; e->depth = depth; e->flag = flag; e->move = move;
-    e->score = score_to_tt(score);
+    if (depth > 255) depth = 255;
+    U64 data = (U64)(move & 0xFFFFFF) | ((U64)(score_to_tt(score) + 65536) << 24)
+             | ((U64)depth << 42) | ((U64)flag << 50);
+    e->data = data;
+    e->key_x = pos.hash ^ data;
 }
 
 int tt_probe(int depth, int alpha, int beta, int *score, int *move) {
     TTEntry *e = &tt[pos.hash % tt_size];
-    if (e->key != pos.hash) return 0;
-    *move = e->move;
-    if (e->depth < depth) return 0;
-    int s = score_from_tt(e->score);
-    if (e->flag == TT_EXACT) { *score = s; return 1; }
-    if (e->flag == TT_UPPER && s <= alpha) { *score = s; return 1; }
-    if (e->flag == TT_LOWER && s >= beta) { *score = s; return 1; }
+    U64 data = e->data, key_x = e->key_x;
+    if ((key_x ^ data) != pos.hash) return 0;
+    *move = (int)(data & 0xFFFFFF);
+    int edepth = (int)((data >> 42) & 0xFF), flag = (int)((data >> 50) & 3);
+    if (edepth < depth) return 0;
+    int s = score_from_tt((int)((data >> 24) & 0x3FFFF) - 65536);
+    if (flag == TT_EXACT) { *score = s; return 1; }
+    if (flag == TT_UPPER && s <= alpha) { *score = s; return 1; }
+    if (flag == TT_LOWER && s >= beta) { *score = s; return 1; }
     return 0;
 }
 
@@ -815,6 +832,7 @@ static double now_ms(void) { return now_seconds() * 1000.0; }
 
 static void check_time(void) {
     if (time_set && now_ms() > stop_time) stopped = 1;
+    if (my_tid) shared_nodes[my_tid] = nodes;
 }
 
 static int is_repetition(void) {
@@ -899,7 +917,8 @@ static int has_pieces(int side) {   /* anything besides pawns and king? (null mo
 #define TREE_PLY 4
 typedef struct { int parent, kid, sib, move, score, bound, visits, ply, nkids; } TNode;
 static TNode tree[TREE_MAX];
-static int tree_n, tree_on, tree_last_move, tree_stack[TREE_PLY + 1];
+static int tree_n, tree_stack[TREE_PLY + 1];
+static TLS int tree_on, tree_last_move;   /* only the main thread records the tree */
 
 int negamax(int alpha, int beta, int depth);
 
@@ -1063,17 +1082,30 @@ static void emit_tree(int depth, int score) {
     fflush(stdout);
 }
 
+/* Lazy SMP: every thread runs its own iterative deepening on the same position and they all
+   share one memory table. No thread waits for another. Helpers skip some depths (so they are
+   not all busy with the same iteration), and what they write into the table makes the main
+   thread's search faster and deeper. Only the main thread talks to the GUI and picks the move. */
+static const int skip_size[20]  = { 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4 };
+static const int skip_phase[20] = { 0, 1, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 6, 7 };
+
+static long long total_nodes(void) {
+    long long t = nodes;
+    for (int i = 1; i < num_threads; i++) t += shared_nodes[i];
+    return t;
+}
+
 /* Iterative deepening: search depth 1, 2, 3 ... until the time is used up. */
-void search_position(int max_depth) {
+static int iterate(int max_depth) {
     char buf[8];
-    nodes = 0; stopped = 0; ply = 0;
-    memset(killers, 0, sizeof(killers));
-    memset(history_score, 0, sizeof(history_score));
-    search_start = now_ms();
-    int best = 0;
+    int main_thread = my_tid == 0;
+    int best = 0, score = 0;
     root_prev_best = 0;
-    int score = 0;
     for (int depth = 1; depth <= max_depth; depth++) {
+        if (!main_thread) {
+            int i = (my_tid - 1) % 20;
+            if (((depth + skip_phase[i]) / skip_size[i]) % 2) continue;
+        }
         /* Aspiration window: the score rarely jumps between depths, so first search only a
            narrow window around the last score. If the real score is outside it, widen and retry. */
         int delta = 25, alpha = -INF, beta = INF;
@@ -1091,15 +1123,67 @@ void search_position(int max_depth) {
             if (delta > 800) { alpha = -INF; beta = INF; }
         }
         if (stopped) break;
+        if (!main_thread) {
+            if (score > MATE_BOUND || score < -MATE_BOUND) break;
+            continue;
+        }
         double elapsed = now_ms() - search_start;
         move_to_uci(best, buf);
-        if (score > MATE_BOUND)       printf("info depth %d score mate %d nodes %lld time %.0f pv %s\n", depth, (MATE - score + 1) / 2, nodes, elapsed, buf);
-        else if (score < -MATE_BOUND) printf("info depth %d score mate %d nodes %lld time %.0f pv %s\n", depth, -(MATE + score) / 2, nodes, elapsed, buf);
-        else                          printf("info depth %d score cp %d nodes %lld time %.0f pv %s\n", depth, score, nodes, elapsed, buf);
+        long long n = total_nodes();
+        if (score > MATE_BOUND)       printf("info depth %d score mate %d nodes %lld time %.0f pv %s\n", depth, (MATE - score + 1) / 2, n, elapsed, buf);
+        else if (score < -MATE_BOUND) printf("info depth %d score mate %d nodes %lld time %.0f pv %s\n", depth, -(MATE + score) / 2, n, elapsed, buf);
+        else                          printf("info depth %d score cp %d nodes %lld time %.0f pv %s\n", depth, score, n, elapsed, buf);
         fflush(stdout);
         if (tree_on) emit_tree(depth, score);
         if (time_set && now_ms() > soft_time) break;     /* next depth would likely not finish */
         if (score > MATE_BOUND || score < -MATE_BOUND) break;   /* found a forced mate */
+    }
+    return best;
+}
+
+typedef struct { int tid, max_depth; Board pos; int rep_count; U64 rep[2048]; } HelperArg;
+
+static void *helper_main(void *vp) {
+    HelperArg *h = vp;
+    my_tid = h->tid;
+    pos = h->pos; rep_count = h->rep_count;
+    memcpy(rep_table, h->rep, sizeof(U64) * (size_t)h->rep_count);
+    nodes = 0; ply = 0;
+    memset(killers, 0, sizeof(killers));
+    memset(history_score, 0, sizeof(history_score));
+    iterate(h->max_depth);
+    shared_nodes[my_tid] = nodes;
+    return NULL;
+}
+
+void search_position(int max_depth) {
+    char buf[8];
+    nodes = 0; stopped = 0; ply = 0; my_tid = 0;
+    memset(killers, 0, sizeof(killers));
+    memset(history_score, 0, sizeof(history_score));
+    search_start = now_ms();
+    for (int i = 0; i < MAX_THREADS; i++) shared_nodes[i] = 0;
+
+    pthread_t th[MAX_THREADS];
+    HelperArg *args[MAX_THREADS] = { 0 };
+    int started[MAX_THREADS] = { 0 };
+    for (int t = 1; t < num_threads; t++) {
+        args[t] = malloc(sizeof(HelperArg));
+        args[t]->tid = t; args[t]->max_depth = max_depth;
+        args[t]->pos = pos; args[t]->rep_count = rep_count;
+        memcpy(args[t]->rep, rep_table, sizeof(U64) * (size_t)rep_count);
+        pthread_attr_t attr; pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 16u * 1024 * 1024);
+        started[t] = pthread_create(&th[t], &attr, helper_main, args[t]) == 0;
+        pthread_attr_destroy(&attr);
+    }
+
+    int best = iterate(max_depth);
+
+    stopped = 1;                                   /* tell the helpers to finish, then wait for them */
+    for (int t = 1; t < num_threads; t++) {
+        if (started[t]) pthread_join(th[t], NULL);
+        free(args[t]);
     }
     if (!best) {     /* safety net: always answer with some legal move */
         MoveList list; generate_moves(&list);
@@ -1188,13 +1272,26 @@ void uci_loop(void) {
     while (fgets(line, sizeof(line), stdin)) {
         if (strncmp(line, "uci", 3) == 0 && (line[3] == '\n' || line[3] == 0 || line[3] == '\r')) {
             printf("id name VerXhess 6\nid author Claude and you\n"
+                   "option name Hash type spin default 64 min 1 max 4096\n"
+                   "option name Threads type spin default 1 min 1 max 64\n"
                    "option name ShowTree type check default false\nuciok\n"); fflush(stdout);
         } else if (strncmp(line, "isready", 7) == 0) {
             printf("readyok\n"); fflush(stdout);
         } else if (strncmp(line, "ucinewgame", 10) == 0) {
             tt_clear(); parse_fen(START_FEN); rep_count = 0;
         } else if (strncmp(line, "setoption", 9) == 0) {
+            char *val = strstr(line, "value");
             if (strstr(line, "ShowTree")) tree_on = strstr(line, "true") != NULL;
+            else if (val && strstr(line, "name Threads")) {
+                num_threads = atoi(val + 5);
+                if (num_threads < 1) num_threads = 1;
+                if (num_threads > MAX_THREADS) num_threads = MAX_THREADS;
+            } else if (val && strstr(line, "name Hash")) {
+                int mb = atoi(val + 5);
+                if (mb < 1) mb = 1;
+                if (mb > 4096) mb = 4096;
+                tt_init(mb);
+            }
         } else if (strncmp(line, "position", 8) == 0) {
             uci_position(line);
         } else if (strncmp(line, "go", 2) == 0) {
