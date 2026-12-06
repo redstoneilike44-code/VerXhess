@@ -1,6 +1,6 @@
 /*
  * VerXhess - a chess engine in C.
- * Copyright (C) 2026 VerXhess contributors
+ * Copyright (C) 2026 redstoneilike44-code
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
