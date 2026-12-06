@@ -1271,7 +1271,7 @@ void uci_loop(void) {
     rep_count = 0;
     while (fgets(line, sizeof(line), stdin)) {
         if (strncmp(line, "uci", 3) == 0 && (line[3] == '\n' || line[3] == 0 || line[3] == '\r')) {
-            printf("id name VerXhess 6\nid author Claude and you\n"
+            printf("id name VerXhess 7\nid author Claude and you\n"
                    "option name Hash type spin default 64 min 1 max 4096\n"
                    "option name Threads type spin default 1 min 1 max 64\n"
                    "option name ShowTree type check default false\nuciok\n"); fflush(stdout);

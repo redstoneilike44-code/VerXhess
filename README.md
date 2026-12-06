@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/logo.png" alt="VerXhess 6" width="480"></p>
+<p align="center"><img src="assets/logo.png" alt="VerXhess" width="480"></p>
 
 # VerXhess
 
@@ -38,7 +38,11 @@ Or by hand: `gcc -O2 -Wall -o verxhess verxhess.c -lm -pthread`
 
 ## Strength
 
-There is no official rating. In its own testing (cutechess-cli, many games on one machine), each change had to beat the previous version. Against Stockfish with its strength deliberately limited it won comfortably at the lower levels, and it loses to full-strength Stockfish. Results against a weakened Stockfish overstate real strength, so treat them as a rough guide only.
+There is no official rating. In its own testing (cutechess-cli, many games on one machine), each change had to beat the previous version.
+
+Measured with cutechess-cli at 20 s + 0.2 s per move, one thread each, against Stockfish 19 with its strength limited (UCI_Elo): VerXhess won clearly at the 2400 and 2600 settings (20 games each) and lost at 2800 (13 wins, 36 losses, 11 draws in 60 games). That puts it at roughly 2650 on Stockfish's own scale, give or take about 90. This is not a FIDE, Lichess or chess.com rating, the games are very fast, and results against a weakened Stockfish overstate real strength, so treat it as a rough guide only. It loses to full-strength Stockfish.
+
+Threads: 4 threads beat 1 thread by 31 wins, 16 losses and 33 draws over 80 games at 10 s + 0.1 s per move (about +66 Elo, plus or minus 59).
 
 ## Live tree viewer
 
